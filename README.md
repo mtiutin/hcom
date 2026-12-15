@@ -243,7 +243,7 @@ hcom launch flags:
 
 | Flag | Purpose |
 |---|---|
-| `--tag <name>` | Group label — agents can be addressed as `@tag` |
+| `--tag <name>` | Group label — local agents can be addressed as `@tag-`; agents on another device as `@tag-:DEVICE` (the suffix after `/clear` doesn't matter) |
 | `--terminal <preset>` | Where windows open: `default` (auto-detect), `kitty`, `wezterm`, `tmux`, `cmux`, `iterm`, etc… |
 | `--dir <path>` | Directory where the agent launches |
 | `--headless` | Run in background pty with no terminal window |

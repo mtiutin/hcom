@@ -224,8 +224,9 @@ fn build_unmatched_error(unmatched: &[String], full_names: &[String], from_text:
 /// Resolution order:
 /// 1. Exact base name
 /// 2. Exact full display name ({tag}-{name})
-/// 3. Exact tag group when the target ends in `-`
-/// 4. Unique remote prefix when the target contains `:`
+/// 3. Exact tag group when the target ends in `-` (local agents only)
+/// 4. Exact tag group on one remote device: `<tag>-:<DEVICE>`
+/// 5. Unique remote prefix when the target contains `:`
 ///
 /// Special case: bigboss:SUFFIX resolves to bigboss (virtual identity, device-agnostic).
 fn match_target(target: &str, instances: &[InstanceInfo]) -> Result<Vec<String>, String> {
@@ -259,6 +260,31 @@ fn match_target(target: &str, instances: &[InstanceInfo]) -> Result<Vec<String>,
         let matches: Vec<String> = instances
             .iter()
             .filter(|inst| !inst.name.contains(':'))
+            .filter(|inst| {
+                inst.tag
+                    .as_deref()
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case(tag_target))
+            })
+            .map(|inst| inst.name.clone())
+            .collect();
+        return Ok(dedup_preserving_order(&matches));
+    }
+
+    // A remote agent's name carries a random suffix that changes after /clear,
+    // so `<tag>-:<DEVICE>` names it by its tag instead. The device is explicit:
+    // a plain `<tag>-` group never fans out across devices.
+    if let Some((tag_part, device)) = target.rsplit_once(':')
+        && let Some(tag_target) = tag_part.strip_suffix('-')
+        && !tag_target.is_empty()
+        && !device.is_empty()
+    {
+        let matches: Vec<String> = instances
+            .iter()
+            .filter(|inst| {
+                inst.name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, d)| d.eq_ignore_ascii_case(device))
+            })
             .filter(|inst| {
                 inst.tag
                     .as_deref()
@@ -1078,6 +1104,48 @@ mod tests {
         let instances = make_instances(&[("luna:BOXE", None), ("luna:BOLT", None)]);
         let err = match_target("luna:BO", &instances).unwrap_err();
         assert!(err.contains("Ambiguous remote @mention @luna:BO"));
+    }
+
+    #[test]
+    fn test_match_target_remote_tag_group_on_device() {
+        let instances = make_instances(&[
+            ("magi:ZADI", Some("bridge")),
+            ("kira:ZADI", Some("other")),
+            ("luna:BOXE", Some("bridge")),
+            ("nova", Some("bridge")),
+        ]);
+        assert_eq!(
+            match_target("bridge-:ZADI", &instances).unwrap(),
+            vec!["magi:ZADI"]
+        );
+        assert_eq!(
+            match_target("BRIDGE-:zadi", &instances).unwrap(),
+            vec!["magi:ZADI"]
+        );
+    }
+
+    #[test]
+    fn test_match_target_remote_tag_group_requires_exact_tag_and_device() {
+        let instances = make_instances(&[
+            ("magi:ZADI", Some("bridge-extra")),
+            ("kira:ZADIX", Some("bridge")),
+            ("puri:ZADI", None),
+        ]);
+        assert!(match_target("bridge-:ZADI", &instances).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_match_target_local_tag_group_still_skips_remote() {
+        let instances = make_instances(&[("magi:ZADI", Some("bridge")), ("nova", Some("bridge"))]);
+        assert_eq!(match_target("bridge-", &instances).unwrap(), vec!["nova"]);
+    }
+
+    #[test]
+    fn test_extract_mentions_keeps_remote_tag_address() {
+        assert_eq!(
+            crate::shared::constants::extract_mentions("ping @miha-second-brain-:ZADI now"),
+            vec!["miha-second-brain-:ZADI"]
+        );
     }
 
     #[test]
