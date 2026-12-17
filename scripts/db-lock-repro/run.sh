@@ -182,10 +182,10 @@ fsyncs=$((fs_end - fs_start))
     echo "EVIDENCE polls_ok=$(cat "$RUN"/modpoll_ok.* 2>/dev/null | awk -v t="$t_start" '$1 >= t' | wc -l) polls_fail=$modpoll_fail"
     echo "EVIDENCE sends_ok=$(wc -l <"$RUN/send_ok" 2>/dev/null || echo 0) send_err_bytes=$(stat -c %s "$SEND_ERR")"
     echo "EVIDENCE fsync_duty=$(awk -v n="$fsyncs" -v ms="$STALL_MS" -v s="$SECS" 'BEGIN { printf "%.3f", n * ms / 1000 / s }') (stall seconds per wall second, spikes excluded)"
-    echo "EVIDENCE db_message_events_from_repro=$(python3 -I -c '
+    echo "EVIDENCE db_sends_delivered=$(python3 -I -c '
 import sqlite3, sys
 c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-print(c.execute("SELECT count(*) FROM events WHERE type=? AND instance=?", ("message", "repro")).fetchone()[0])' "$HCOM_DIR/hcom.db" 2>&1)"
+print(c.execute("SELECT count(*) FROM events WHERE type=? AND instance=? AND data LIKE ?", ("message", "ext_repro", "%\"delivered_to\":[\"sim%")).fetchone()[0])' "$HCOM_DIR/hcom.db" 2>&1)"
     echo "EVIDENCE list_json_head:"
     LD_PRELOAD=$SHIM "$BIN" list --json 2>/dev/null | head -c 1200
     echo
