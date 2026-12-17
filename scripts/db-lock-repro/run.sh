@@ -75,8 +75,12 @@ BIN_SHA=$(sha256sum "$BIN" | cut -c1-8)
 SHIM=$RUN/fsync_stall.so
 cc -O2 -fPIC -shared -o "$SHIM" "$HERE/fsync_stall.c" -ldl || refuse "cannot build the fsync shim"
 export FSYNC_COUNT_FILE=$RUN/fsync.count FSYNC_STALL_MS=$STALL_MS FSYNC_SPIKE_MS=$SPIKE_MS
-: >"$FSYNC_COUNT_FILE"
-fsyncs_now() { od -An -t u8 -N 8 "$FSYNC_COUNT_FILE" 2>/dev/null | tr -d ' ' | sed 's/^$/0/'; }
+head -c 8 /dev/zero >"$FSYNC_COUNT_FILE"
+fsyncs_now() {
+    local v
+    v=$(od -An -t u8 -N 8 "$FSYNC_COUNT_FILE" 2>/dev/null | tr -d ' ')
+    echo "${v:-0}"
+}
 
 # Self-test: an fsync on a file named hcom.db must be intercepted and counted.
 before=$(fsyncs_now)
@@ -128,17 +132,33 @@ PIDS+=($!)
 
 # ---- measure ---------------------------------------------------------------
 LOG=$HCOM_DIR/.tmp/logs/hcom.log
+# Count over the live log and its rotated backups, so a rotation inside the
+# slice cannot hide lines.
+count_log() { cat "$LOG"* 2>/dev/null | grep -c "$1"; }
+seats_up() { tmux -L "$TMUX_SOCK" list-windows -F '#{window_name}' 2>/dev/null | grep -c '^sim'; }
+not_exercised() { echo "NOT EXERCISED: $*" >&2; exit 4; }
+
 sleep "$WARMUP"
-log_off=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+[ -f "$LOG" ] || not_exercised "no hcom.log under scratch after warmup ($LOG)"
+[ "$(seats_up)" -eq "$SEATS" ] || not_exercised "only $(seats_up)/$SEATS pty seats alive after warmup"
+[ "$(count_log delivery.plugin_mode)" -ge "$SEATS" ] || not_exercised "fewer than $SEATS native delivery loops logged delivery.plugin_mode"
+locked_start=$(count_log 'database is locked')
 send_off=$(stat -c %s "$SEND_ERR")
+t_start=$(date +%s)
 fs_start=$(fsyncs_now)
 sleep "$SECS"
 fs_end=$(fsyncs_now)
+[ "$(seats_up)" -eq "$SEATS" ] || not_exercised "only $(seats_up)/$SEATS pty seats alive at the end"
 
-locked=$(( $( { tail -c +"$((log_off + 1))" "$LOG" 2>/dev/null; tail -c +"$((send_off + 1))" "$SEND_ERR"; } | grep -c 'database is locked') ))
-modpoll_fail=$(cat "$RUN"/modpoll_fail.* 2>/dev/null | wc -l)
+locked_log=$(( $(count_log 'database is locked') - locked_start ))
+[ "$locked_log" -ge 0 ] || not_exercised "log rotation dropped lines inside the slice"
+locked_send=$(tail -c +"$((send_off + 1))" "$SEND_ERR" | grep -c 'database is locked')
+locked=$((locked_log + locked_send))
+modpoll_fail=$(cat "$RUN"/modpoll_fail.* 2>/dev/null | awk -v t="$t_start" '$1 >= t' | wc -l)
+# stale = seats that are not listening (a reaped seat counts); NA if no sim row parses.
 stale=$(LD_PRELOAD=$SHIM "$BIN" list --json 2>/dev/null | python3 -I -c '
 import json, sys
+seats = int(sys.argv[1])
 raw = sys.stdin.read()
 try:
     rows = json.loads(raw)
@@ -147,8 +167,11 @@ except ValueError:
 if isinstance(rows, dict):
     rows = rows.get("instances", [rows])
 sims = [r for r in rows if str(r.get("base_name", r.get("name", ""))).startswith("sim")]
-print(sum(1 for r in sims if r.get("status") != "listening"))')
-stale=${stale:-NA}
+if not sims:
+    print("NA")
+else:
+    print(seats - sum(1 for r in sims if r.get("status") == "listening"))' "$SEATS")
+[ "${stale:-NA}" != NA ] || not_exercised "hcom list --json returned no sim rows"
 fsyncs=$((fs_end - fs_start))
 
 echo "RESULT label=$LABEL bin_sha=$BIN_SHA seats=$SEATS secs=$SECS stall_ms=$STALL_MS locked=$locked modpoll_fail=$modpoll_fail stale=$stale fsyncs=$fsyncs"
