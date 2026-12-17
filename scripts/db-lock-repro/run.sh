@@ -3,7 +3,7 @@
 #
 #   run.sh --label L --bin BIN --seats N --secs S --scratch DIR
 #          [--stall shim|io] [--stall-ms 15] [--spike-ms 1000] [--warmup 60]
-#          [--seed 241]
+#          [--seed 241] [--stagger 0.5]
 #
 # Starts N simulated Claude seats (the real `hcom pty claude` loop on a dummy
 # tool, plus an emulated mod poller each) against a generated database under
@@ -14,7 +14,7 @@
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-LABEL="" BIN="" SEATS="" SECS="" SCRATCH="" STALL=shim STALL_MS=15 SPIKE_MS=1000 WARMUP=60 SEED=241
+LABEL="" BIN="" SEATS="" SECS="" SCRATCH="" STALL=shim STALL_MS=15 SPIKE_MS=1000 WARMUP=60 SEED=241 STAGGER=0.5
 while [ $# -gt 0 ]; do
     case $1 in
         --label) LABEL=$2; shift 2 ;;
@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
         --spike-ms) SPIKE_MS=$2; shift 2 ;;
         --warmup) WARMUP=$2; shift 2 ;;
         --seed) SEED=$2; shift 2 ;;
+        --stagger) STAGGER=$2; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 64 ;;
     esac
 done
@@ -111,10 +112,12 @@ for k in $(seq 1 "$SEATS"); do
     cmd=$(printf 'exec env HOME=%q HCOM_DIR=%q HCOM_CLAUDE_DELIVERY=native HCOM_INSTANCE_NAME=sim%s HCOM_PROCESS_ID=proc-sim%s LD_PRELOAD=%q FSYNC_COUNT_FILE=%q FSYNC_STALL_MS=%q FSYNC_SPIKE_MS=%q nice -n 10 %q pty claude --hcom-tool-path %q' \
         "$HOME" "$HCOM_DIR" "$k" "$k" "$SHIM" "$FSYNC_COUNT_FILE" "$STALL_MS" "$SPIKE_MS" "$BIN" "$HERE/dummy-tool.sh")
     tmux -L "$TMUX_SOCK" new-window -d -n "sim$k" "$cmd"
+    sleep "$STAGGER"   # a simultaneous start makes the pty spawns themselves hit "database is locked"
 done
 for k in $(seq 1 "$SEATS"); do
     LD_PRELOAD=$SHIM nice -n 10 "$HERE/modpoll-loop.sh" "$BIN" "$k" "$RUN" &
     PIDS+=($!)
+    sleep "$STAGGER"
 done
 
 SEND_ERR=$RUN/send.err
