@@ -66,12 +66,12 @@ def main():
         pad = words(rng, max(1, int(rng.gauss(a.mean_len, a.mean_len / 4)) // 7))
         if r < 0.85:
             data = {"status": rng.choice(["active", "listening"]), "context": "tool:synthetic", "detail": pad}
-            return ("status", f"n{rng.randint(1, 60)}", json.dumps(data), ts)
+            return ("status", ts, f"n{rng.randint(1, 60)}", json.dumps(data))
         if r < 0.95:
             data = {"from": "synth", "text": pad, "scope": "broadcast", "delivered_to": [], "mentions": []}
-            return ("message", "synth", json.dumps(data), ts)
+            return ("message", ts, "synth", json.dumps(data))
         data = {"action": rng.choice(["started", "stopped"]), "by": "synth", "reason": pad[:60]}
-        return ("life", f"n{rng.randint(1, 60)}", json.dumps(data), ts)
+        return ("life", ts, f"n{rng.randint(1, 60)}", json.dumps(data))
 
     sql = "INSERT INTO events (type, timestamp, instance, data) VALUES (?, ?, ?, ?)"
     i = 0
