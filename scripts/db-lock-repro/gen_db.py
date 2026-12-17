@@ -2,7 +2,7 @@
 """Synthetic hcom database for the db-lock reproduction.
 
   gen_db.py --bin BIN --seats N [--seed 241] [--events 340000] [--size-mb 566]
-            [--mean-len 900] [--behind 3000]
+            [--mean-len 380] [--behind 3000]
 
 HCOM_DIR and HOME come from the environment (run.sh sets both under scratch).
 The schema is created by the binary itself (`BIN list`); rows are added with
@@ -41,7 +41,7 @@ def main():
     ap.add_argument("--seed", type=int, default=241)
     ap.add_argument("--events", type=int, default=340_000)
     ap.add_argument("--size-mb", type=int, default=566)
-    ap.add_argument("--mean-len", type=int, default=900)
+    ap.add_argument("--mean-len", type=int, default=380)
     ap.add_argument("--behind", type=int, default=3000)
     a = ap.parse_args()
 
