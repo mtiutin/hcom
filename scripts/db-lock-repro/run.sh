@@ -123,7 +123,9 @@ SEND_ERR=$RUN/send.err
     n=0
     while [ ! -e "$RUN/stop" ]; do
         k=$(( n % SEATS + 1 ))
-        LD_PRELOAD=$SHIM "$BIN" send --from repro "@sim$k" -- "load $n" >/dev/null 2>>"$SEND_ERR"
+        if LD_PRELOAD=$SHIM "$BIN" send --from repro "@sim$k" -- "load $n" >/dev/null 2>>"$SEND_ERR"; then
+            date +%s >>"$RUN/send_ok"
+        fi
         n=$((n + 1))
         sleep 20
     done
@@ -173,6 +175,21 @@ else:
     print(seats - sum(1 for r in sims if r.get("status") == "listening"))' "$SEATS")
 [ "${stale:-NA}" != NA ] || not_exercised "hcom list --json returned no sim rows"
 fsyncs=$((fs_end - fs_start))
+
+# Evidence that the seats were exercised (stderr, before RESULT).
+{
+    echo "EVIDENCE log_lines=$(cat "$LOG"* 2>/dev/null | wc -l) plugin_mode=$(count_log delivery.plugin_mode) seats_up=$(seats_up)"
+    echo "EVIDENCE polls_ok=$(cat "$RUN"/modpoll_ok.* 2>/dev/null | awk -v t="$t_start" '$1 >= t' | wc -l) polls_fail=$modpoll_fail"
+    echo "EVIDENCE sends_ok=$(wc -l <"$RUN/send_ok" 2>/dev/null || echo 0) send_err_bytes=$(stat -c %s "$SEND_ERR")"
+    echo "EVIDENCE fsync_duty=$(awk -v n="$fsyncs" -v ms="$STALL_MS" -v s="$SECS" 'BEGIN { printf "%.3f", n * ms / 1000 / s }') (stall seconds per wall second, spikes excluded)"
+    echo "EVIDENCE db_message_events_from_repro=$(python3 -I -c '
+import sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+print(c.execute("SELECT count(*) FROM events WHERE type=? AND instance=?", ("message", "repro")).fetchone()[0])' "$HCOM_DIR/hcom.db" 2>&1)"
+    echo "EVIDENCE list_json_head:"
+    LD_PRELOAD=$SHIM "$BIN" list --json 2>/dev/null | head -c 1200
+    echo
+} >&2
 
 echo "RESULT label=$LABEL bin_sha=$BIN_SHA seats=$SEATS secs=$SECS stall_ms=$STALL_MS locked=$locked modpoll_fail=$modpoll_fail stale=$stale fsyncs=$fsyncs"
 if [ "$LABEL" = base ] && [ "$SEATS" -ge 22 ]; then
