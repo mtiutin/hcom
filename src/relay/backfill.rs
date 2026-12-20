@@ -796,6 +796,26 @@ mod tests {
     }
 
     #[test]
+    fn request_params_sql_bytes_are_pinned() {
+        let gap = Gap {
+            after: 10,
+            before: 20,
+            short_id: "ABCD".into(),
+            detected_at: 0.0,
+            request_id: None,
+            sent_at: 0.0,
+            attempts: 0,
+            recovered: 0,
+            wide: false,
+            shrink: 0,
+        };
+        assert_eq!(
+            request_params(&gap)["sql"].as_str().unwrap(),
+            "id > 10 AND id < 20 AND instance NOT LIKE '%:%' AND instance != '_device' AND type NOT IN ('control', 'rpc_result') AND json_extract(data, '$._relay') IS NULL"
+        );
+    }
+
+    #[test]
     #[serial]
     fn an_offline_peer_keeps_its_gap_without_spending_attempts() {
         let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
