@@ -480,11 +480,80 @@ const REMOTE_RPC_HANDLERS: &[(&str, RemoteRpcHandler)] = &[
     (rpc_action::SUB_UNSUB, handle_remote_sub_unsub),
 ];
 
-pub fn advertised_remote_capabilities() -> Vec<&'static str> {
+/// The actions this device advertises to relay peers. Unless it accepts remote control
+/// it answers only catch-up backfill (`events`), so peers' CLIs stop sending the rest.
+pub fn advertised_remote_capabilities(config: &HcomConfig) -> Vec<&'static str> {
+    if !config.relay_accept_control {
+        return vec![rpc_action::EVENTS];
+    }
     REMOTE_RPC_HANDLERS
         .iter()
         .map(|(action, _)| *action)
         .collect()
+}
+
+/// Answer sent for every remote request this device refuses.
+pub(crate) const REMOTE_CONTROL_REFUSED: &str =
+    "remote control refused by this device (relay.accept_control=false)";
+
+/// Why a remote request must not reach its handler, or `None` to let it through.
+/// Without `relay.accept_control` only a request shaped exactly like catch-up backfill passes.
+fn remote_control_refusal(
+    config: &HcomConfig,
+    action: &str,
+    params: &Value,
+) -> Option<&'static str> {
+    if config.relay_accept_control
+        || (action == rpc_action::EVENTS && is_backfill_events_request(params))
+    {
+        return None;
+    }
+    Some(REMOTE_CONTROL_REFUSED)
+}
+
+/// A backfill request carries no structured filters and the exact catch-up sql.
+/// A missing or non-string `sql` is not backfill.
+fn is_backfill_events_request(params: &Value) -> bool {
+    let no_filters = match params.get("filters") {
+        None => true,
+        Some(v) => v.is_null() || v.as_object().is_some_and(|o| o.is_empty()),
+    };
+    no_filters
+        && params
+            .get("sql")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_backfill_sql)
+}
+
+/// True only for the byte-exact string `backfill::backfill_sql` builds. Never trims: the
+/// events handler trims, the matcher must not.
+fn is_backfill_sql(sql: &str) -> bool {
+    fn take_digits(s: &str) -> Option<(&str, &str)> {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0).then(|| s.split_at(n))
+    }
+    let Some(rest) = sql.strip_prefix("id > ") else {
+        return false;
+    };
+    let Some((after, rest)) = take_digits(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(" AND id < ") else {
+        return false;
+    };
+    let Some((before, _)) = take_digits(rest) else {
+        return false;
+    };
+    let (Ok(after), Ok(before)) = (after.parse::<i64>(), before.parse::<i64>()) else {
+        return false;
+    };
+    sql == super::backfill::backfill_sql(after, before)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts handler invocations in tests, so a refusal can prove no handler ran.
+    static HANDLER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn find_remote_rpc_handler(action: &str) -> Option<RemoteRpcHandler> {
@@ -942,8 +1011,9 @@ fn handle_remote_config_set(
 }
 
 fn reject_remote_secret_field(field: &str) -> Result<(), String> {
-    let normalized = normalize_config_field(field);
+    let normalized = normalize_config_field(field).to_ascii_uppercase();
     let secret = match normalized.as_str() {
+        "HCOM_RELAY_ACCEPT_CONTROL" => "relay_accept_control",
         "HCOM_RELAY_PSK" => "relay_psk",
         "HCOM_RELAY_TOKEN" => "relay_token",
         "HCOM_RELAY_ID" => "relay_id",
@@ -1339,7 +1409,22 @@ pub fn handle_control_events(
     own_short_id: &str,
     source_device: &str,
 ) -> bool {
-    let config = HcomConfig::load(None);
+    handle_control_events_with_config(
+        db,
+        events,
+        own_short_id,
+        source_device,
+        &HcomConfig::load(None),
+    )
+}
+
+fn handle_control_events_with_config(
+    db: &HcomDb,
+    events: &[Value],
+    own_short_id: &str,
+    source_device: &str,
+    config: &HcomConfig,
+) -> bool {
     let seen_key = format!("relay_ctrl_{}", source_device);
     let now = crate::shared::time::now_epoch_f64();
     // Keyed by the `ts` exactly as sent, mapped to its value for expiry. Keys stay
@@ -1409,7 +1494,25 @@ pub fn handle_control_events(
                 .get("from")
                 .and_then(|v| v.as_str())
                 .unwrap_or("remote");
-            let rpc_result = handler(db, &params, initiated_by, &config);
+            if let Some(refusal) = remote_control_refusal(config, action, &params) {
+                log::log_warn(
+                    "relay",
+                    "relay.control_refused",
+                    &format!(
+                        "action={action} from={initiated_by} one_way={}",
+                        request_id.is_empty()
+                    ),
+                );
+                if !request_id.is_empty() {
+                    // The answer rides the next push, so the requester never times out.
+                    produced_rpc_results = true;
+                    emit_rpc_result(db, request_id, action, false, &json!({ "error": refusal }));
+                }
+                continue;
+            }
+            #[cfg(test)]
+            HANDLER_CALLS.with(|c| c.set(c.get() + 1));
+            let rpc_result = handler(db, &params, initiated_by, config);
 
             if request_id.is_empty() {
                 if let Err(error) = rpc_result {
@@ -1465,6 +1568,13 @@ mod tests {
         db.init_db().unwrap();
         std::mem::forget(dir);
         db
+    }
+
+    fn accepting() -> HcomConfig {
+        HcomConfig {
+            relay_accept_control: true,
+            ..Default::default()
+        }
     }
 
     fn latest_rpc_result(db: &HcomDb) -> serde_json::Value {
@@ -1718,7 +1828,13 @@ mod tests {
             }
         })];
 
-        assert!(handle_control_events(&db, &events, "WXYZ", "device-123"));
+        assert!(handle_control_events_with_config(
+            &db,
+            &events,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
         let result = latest_rpc_result(&db);
         assert_eq!(result["request_id"], "req-kill");
         assert_eq!(result["action"], "kill");
@@ -1758,9 +1874,21 @@ mod tests {
             kill_event(now, "ABCD", "req-a"),
             kill_event(now - 1.0, "WXYZ", "req-b"),
         ];
-        assert!(handle_control_events(&db, &first, "WXYZ", "device-123"));
+        assert!(handle_control_events_with_config(
+            &db,
+            &first,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
         let late = [kill_event(now - 2.0, "WXYZ", "req-c")];
-        assert!(handle_control_events(&db, &late, "WXYZ", "device-123"));
+        assert!(handle_control_events_with_config(
+            &db,
+            &late,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
         assert_eq!(rpc_result_count(&db), 2);
     }
 
@@ -1773,9 +1901,21 @@ mod tests {
             r#"[{{"type":"control","ts":{now}.0000022,"data":{{"action":"kill","target_device":"WXYZ","from":"_:EFGH","request_id":"req-f","params":{{"target":"missing-agent"}}}}}}]"#
         );
         let events: Vec<Value> = serde_json::from_str(&wire).unwrap();
-        assert!(handle_control_events(&db, &events, "WXYZ", "device-123"));
+        assert!(handle_control_events_with_config(
+            &db,
+            &events,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
         let again: Vec<Value> = serde_json::from_str(&wire).unwrap();
-        assert!(!handle_control_events(&db, &again, "WXYZ", "device-123"));
+        assert!(!handle_control_events_with_config(
+            &db,
+            &again,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
         assert_eq!(rpc_result_count(&db), 1);
     }
 
@@ -1784,14 +1924,32 @@ mod tests {
         let db = test_db();
         let now = crate::shared::time::now_epoch_f64();
         let event = [kill_event(now, "WXYZ", "req-once")];
-        assert!(handle_control_events(&db, &event, "WXYZ", "device-123"));
-        assert!(!handle_control_events(&db, &event, "WXYZ", "device-123"));
+        assert!(handle_control_events_with_config(
+            &db,
+            &event,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
+        assert!(!handle_control_events_with_config(
+            &db,
+            &event,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
         let stale = [kill_event(
             now - CONTROL_DEDUP_WINDOW_SECS - 1.0,
             "WXYZ",
             "req-old",
         )];
-        assert!(!handle_control_events(&db, &stale, "WXYZ", "device-123"));
+        assert!(!handle_control_events_with_config(
+            &db,
+            &stale,
+            "WXYZ",
+            "device-123",
+            &accepting()
+        ));
         assert_eq!(rpc_result_count(&db), 1);
     }
 
@@ -1841,6 +1999,349 @@ mod tests {
         assert_eq!(result["disabled"], true);
         let updated = HcomConfig::load(None);
         assert!(!updated.relay_enabled);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_config_cannot_change_accept_control() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = test_db();
+        let config = HcomConfig::default();
+        let want = "relay_accept_control is not remotely queryable";
+        for name in [
+            "relay_accept_control",
+            "HCOM_RELAY_ACCEPT_CONTROL",
+            "HCOM_relay_accept_control",
+            "Relay_Accept_Control",
+        ] {
+            let attempts = [
+                (
+                    "set fields",
+                    handle_remote_config_set(
+                        &db,
+                        &json!({"field": name, "value": "true"}),
+                        "_:X",
+                        &config,
+                    ),
+                ),
+                (
+                    "set instance",
+                    handle_remote_config_set(
+                        &db,
+                        &json!({"instance": "nobody", "field": name, "value": "true"}),
+                        "_:X",
+                        &config,
+                    ),
+                ),
+                (
+                    "get fields",
+                    handle_remote_config_get(&db, &json!({"fields": [name]}), "_:X", &config),
+                ),
+                (
+                    "get instance",
+                    handle_remote_config_get(
+                        &db,
+                        &json!({"instance": "nobody", "field": name}),
+                        "_:X",
+                        &config,
+                    ),
+                ),
+            ];
+            for (leg, result) in attempts {
+                assert_eq!(result.unwrap_err(), want, "{leg} with {name}");
+            }
+        }
+        assert!(!HcomConfig::load(None).relay_accept_control);
+
+        // The dotted toml path is not a config key: set is unknown, get never reads the file.
+        let err = handle_remote_config_set(
+            &db,
+            &json!({"field": "relay.accept_control", "value": "true"}),
+            "_:X",
+            &config,
+        )
+        .unwrap_err();
+        assert!(err.contains("Unknown config key"), "{err}");
+        let got = handle_remote_config_get(
+            &db,
+            &json!({"fields": ["relay.accept_control"]}),
+            "_:X",
+            &config,
+        )
+        .unwrap();
+        assert_eq!(got["relay.accept_control"]["source"], "default", "{got}");
+        assert!(!HcomConfig::load(None).relay_accept_control);
+    }
+
+    fn refusing() -> HcomConfig {
+        HcomConfig::default()
+    }
+
+    /// One control event for device WXYZ; `n` makes its `ts` distinct (dedup keys on `ts`).
+    fn control_event(n: u32, action: &str, request_id: &str, params: Value) -> Value {
+        json!({
+            "type": "control",
+            "ts": crate::shared::time::now_epoch_f64() - f64::from(n) * 0.001,
+            "data": {
+                "action": action,
+                "target_device": "WXYZ",
+                "from": "_:EFGH",
+                "request_id": request_id,
+                "params": params,
+            }
+        })
+    }
+
+    fn dispatch(db: &HcomDb, config: &HcomConfig, event: Value) -> bool {
+        handle_control_events_with_config(db, &[event], "WXYZ", "device-123", config)
+    }
+
+    fn handler_calls() -> usize {
+        HANDLER_CALLS.with(|c| c.get())
+    }
+
+    #[test]
+    fn refused_actions_get_the_explicit_refusal_and_no_handler_runs() {
+        let db = test_db();
+        let before = handler_calls();
+        let actions = [
+            "launch",
+            "kill",
+            "resume",
+            "config_get",
+            "config_set",
+            "relay_off",
+            "term_screen",
+            "term_inject",
+            "transcript",
+            "sub_create",
+            "sub_list",
+            "sub_unsub",
+        ];
+        for (n, action) in actions.iter().enumerate() {
+            let event = control_event(
+                n as u32,
+                action,
+                &format!("req-{action}"),
+                json!({"target": "x"}),
+            );
+            assert!(
+                dispatch(&db, &refusing(), event),
+                "{action}: refusal must be pushed"
+            );
+            let result = latest_rpc_result(&db);
+            assert_eq!(result["action"], *action);
+            assert_eq!(result["ok"], false, "{action}");
+            assert_eq!(
+                result["result"]["error"], REMOTE_CONTROL_REFUSED,
+                "{action}"
+            );
+        }
+        assert_eq!(handler_calls(), before, "no handler may run under refuse");
+        let err = require_successful_rpc_result(json!({
+            "action": "kill", "ok": false, "result": {"error": REMOTE_CONTROL_REFUSED}
+        }))
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "kill failed: remote control refused by this device (relay.accept_control=false)"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn refused_one_way_relay_off_leaves_relay_enabled() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let saved = HcomConfig {
+            relay: "mqtt://127.0.0.1:1".to_string(),
+            relay_id: "relay-1".to_string(),
+            relay_psk: super::super::encode_psk(&[0x22; 32]),
+            relay_enabled: true,
+            ..Default::default()
+        };
+        crate::config::save_toml_config(&saved).unwrap();
+        let db = test_db();
+        let before = handler_calls();
+        let event = control_event(0, "relay_off", "", json!({}));
+        assert!(
+            !dispatch(&db, &refusing(), event),
+            "one-way produces no answer"
+        );
+        assert!(HcomConfig::load(None).relay_enabled);
+        assert_eq!(rpc_result_count(&db), 0);
+        assert_eq!(handler_calls(), before);
+    }
+
+    #[test]
+    fn accepted_control_runs_the_handler() {
+        let db = test_db();
+        let before = handler_calls();
+        assert!(dispatch(
+            &db,
+            &accepting(),
+            control_event(0, "sub_list", "req-a", json!({}))
+        ));
+        assert_eq!(latest_rpc_result(&db)["ok"], true);
+        let fields = control_event(1, "config_get", "req-b", json!({"fields": []}));
+        assert!(dispatch(&db, &accepting(), fields));
+        assert_eq!(latest_rpc_result(&db)["ok"], true);
+        assert_eq!(handler_calls(), before + 2);
+    }
+
+    fn seed_messages(db: &HcomDb, n: usize) {
+        for i in 0..n {
+            db.log_event(
+                "message",
+                "luna",
+                &json!({"from": "luna", "text": format!("m{i}"), "scope": "broadcast"}),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn backfill_shaped_events_is_answered_when_control_is_refused() {
+        let db = test_db();
+        seed_messages(&db, 3);
+        let gap = super::super::backfill::Gap {
+            after: 0,
+            before: 1_000_000,
+            short_id: "ABCD".into(),
+            detected_at: 0.0,
+            request_id: None,
+            sent_at: 0.0,
+            attempts: 0,
+            recovered: 0,
+            wide: false,
+            shrink: 0,
+        };
+        let sent = super::super::backfill::request_params(&gap);
+        let mut with_empty = sent.clone();
+        with_empty["filters"] = json!({});
+        let mut with_null = sent.clone();
+        with_null["filters"] = Value::Null;
+        for (n, params) in [sent, with_empty, with_null].into_iter().enumerate() {
+            let event = control_event(n as u32, "events", &format!("req-{n}"), params);
+            assert!(dispatch(&db, &refusing(), event));
+            let result = latest_rpc_result(&db);
+            assert_eq!(result["ok"], true, "variant {n}: {result}");
+            assert_eq!(result["result"]["count"], 3, "variant {n}");
+        }
+    }
+
+    #[test]
+    fn non_backfill_events_is_refused_when_control_is_refused() {
+        let db = test_db();
+        crate::relay::safe_kv_set(&db, "probe_secret", Some("hunter2"));
+        seed_messages(&db, 2);
+        let tail = " AND instance NOT LIKE '%:%' AND instance != '_device' AND type NOT IN ('control', 'rpc_result') AND json_extract(data, '$._relay') IS NULL";
+        let breakout = "0=1) UNION SELECT 1, key, value, key, value FROM kv --";
+        let good = super::super::backfill::backfill_sql(0, 10);
+        let with_filters = |f: Value| json!({"sql": good, "filters": f});
+        let cases: Vec<(&str, Value)> = vec![
+            ("sql missing", json!({"last": 5})),
+            ("sql not a string", json!({"sql": 5})),
+            ("1=1", json!({"sql": "1=1"})),
+            ("union breakout", json!({"sql": breakout})),
+            (
+                "union after valid prefix",
+                json!({"sql": format!("{good}) UNION SELECT 1, key, value, key, value FROM kv --")}),
+            ),
+            (
+                "negative id",
+                json!({"sql": super::super::backfill::backfill_sql(-1, 10)}),
+            ),
+            (
+                "plus sign",
+                json!({"sql": format!("id > +1 AND id < 10{tail}")}),
+            ),
+            (
+                "leading zero",
+                json!({"sql": format!("id > 01 AND id < 10{tail}")}),
+            ),
+            (
+                "double space",
+                json!({"sql": format!("id >  1 AND id < 10{tail}")}),
+            ),
+            ("leading space", json!({"sql": format!(" {good}")})),
+            ("trailing space", json!({"sql": format!("{good} ")})),
+            ("trailing OR", json!({"sql": format!("{good} OR 1=1")})),
+            (
+                "i64 overflow",
+                json!({"sql": format!("id > 99999999999999999999 AND id < 10{tail}")}),
+            ),
+            (
+                "filters with type",
+                with_filters(json!({"type": ["message"]})),
+            ),
+            (
+                "filters with empty agent",
+                with_filters(json!({"agent": []})),
+            ),
+            ("filters as array", with_filters(json!([]))),
+        ];
+        let before = handler_calls();
+        for (n, (name, params)) in cases.into_iter().enumerate() {
+            let event = control_event(n as u32, "events", &format!("req-{n}"), params);
+            assert!(dispatch(&db, &refusing(), event), "{name}");
+            let result = latest_rpc_result(&db);
+            assert_eq!(result["ok"], false, "case {name}: {result}");
+            assert_eq!(
+                result["result"]["error"], REMOTE_CONTROL_REFUSED,
+                "case {name}"
+            );
+        }
+        assert_eq!(
+            handler_calls(),
+            before,
+            "no handler may run for a refused events request"
+        );
+
+        // Probe check: the breakout string really exploits the unguarded handler.
+        let leaked =
+            handle_remote_events(&db, &json!({"sql": breakout}), "_:X", &accepting()).unwrap();
+        assert!(leaked.to_string().contains("probe_secret"), "{leaked}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_config_dispatch_with_accept_still_refuses_accept_control() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = test_db();
+        let event = control_event(
+            0,
+            "config_set",
+            "req-cfg",
+            json!({"field": "HCOM_relay_accept_control", "value": "true"}),
+        );
+        assert!(dispatch(&db, &accepting(), event));
+        let result = latest_rpc_result(&db);
+        assert_eq!(result["ok"], false);
+        assert_eq!(
+            result["result"]["error"],
+            "relay_accept_control is not remotely queryable"
+        );
+        assert!(!HcomConfig::load(None).relay_accept_control);
+    }
+
+    #[test]
+    fn default_config_refuses_and_advertises_only_events() {
+        let caps = advertised_remote_capabilities(&HcomConfig::default());
+        assert_eq!(caps, vec!["events"]);
+        let db = test_db();
+        safe_kv_set(&db, "relay_short_WXYZ", Some("device-123"));
+        safe_kv_set(
+            &db,
+            "relay_sync_time_device-123",
+            Some(&crate::shared::time::now_epoch_f64().to_string()),
+        );
+        safe_kv_set(&db, "relay_caps_device-123", Some(&json!(caps).to_string()));
+        assert_eq!(
+            read_remote_capabilities(&db, "WXYZ").unwrap(),
+            CachedCapabilities::Advertised(vec!["events".to_string()])
+        );
+        assert_eq!(peer_accepts_action(&db, "WXYZ", "kill"), Some(false));
+        assert_eq!(peer_accepts_action(&db, "WXYZ", "events"), Some(true));
     }
 
     #[test]
@@ -1951,9 +2452,9 @@ mod tests {
     }
 
     #[test]
-    fn test_advertised_remote_capabilities_lists_all_handlers() {
+    fn accepted_control_advertises_every_handler() {
         assert_eq!(
-            advertised_remote_capabilities(),
+            advertised_remote_capabilities(&accepting()),
             vec![
                 "launch",
                 "kill",

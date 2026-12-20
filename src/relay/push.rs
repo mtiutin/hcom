@@ -366,7 +366,9 @@ pub fn build_state(db: &HcomDb, device_uuid: &str) -> Value {
         .flatten()
         .and_then(|ts| parse_iso_timestamp_to_epoch(&ts))
         .unwrap_or(0.0);
-    let capabilities = json!(super::control::advertised_remote_capabilities());
+    let capabilities = json!(super::control::advertised_remote_capabilities(
+        &crate::config::HcomConfig::load(None)
+    ));
 
     json!({
         "instances": instances,
@@ -613,6 +615,15 @@ mod tests {
 
         // Invalid
         assert!(parse_iso_timestamp_to_epoch("not a date").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_state_advertises_only_events_by_default() {
+        let (_dir, _hcom_dir, _home, _guard) = crate::hooks::test_helpers::isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        let state = build_state(&db, "device-uuid");
+        assert_eq!(state["capabilities"], json!(["events"]));
     }
 
     #[test]

@@ -1545,6 +1545,18 @@ Usage:
   hcom relay on     Re-enable relay sync",
         ),
 
+        "HCOM_RELAY_ACCEPT_CONTROL" => Some(
+            "\
+HCOM_RELAY_ACCEPT_CONTROL - Whether this device answers remote control over the relay
+
+Default: false (refuse)
+Stored in [relay] as accept_control in config.toml. Environment overrides are ignored,
+and the value cannot be changed remotely or with `hcom config`: edit config.toml.
+
+When false, only catch-up event backfill is answered; launch, kill, resume, term,
+transcript, config and subscription requests from relay peers are refused.",
+        ),
+
         _ => None,
     } .map(str::to_string)
 }
