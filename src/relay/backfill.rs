@@ -154,6 +154,15 @@ fn shrunk_budget(shrink: u32) -> usize {
         .max(BACKFILL_MIN_BYTES)
 }
 
+/// The exact SQL filter of the catch-up events query for ids strictly between `after` and
+/// `before`. The answering side compares requests against this same builder byte for byte.
+pub(crate) fn backfill_sql(after: i64, before: i64) -> String {
+    format!(
+        "id > {after} AND id < {before} AND instance NOT LIKE '%:%' AND instance != '_device' \
+         AND type NOT IN ('control', 'rpc_result') AND json_extract(data, '$._relay') IS NULL"
+    )
+}
+
 pub(crate) fn request_params(gap: &Gap) -> Value {
     let (last, max_bytes) = if gap.wide {
         (1, BACKFILL_WIDE_MAX_BYTES)
@@ -161,11 +170,7 @@ pub(crate) fn request_params(gap: &Gap) -> Value {
         (BACKFILL_BATCH, shrunk_budget(gap.shrink))
     };
     json!({
-        "sql": format!(
-            "id > {} AND id < {} AND instance NOT LIKE '%:%' AND instance != '_device' \
-             AND type NOT IN ('control', 'rpc_result') AND json_extract(data, '$._relay') IS NULL",
-            gap.after, gap.before
-        ),
+        "sql": backfill_sql(gap.after, gap.before),
         "last": last,
         "max_bytes": max_bytes,
     })
