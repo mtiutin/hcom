@@ -154,6 +154,15 @@ fn shrunk_budget(shrink: u32) -> usize {
         .max(BACKFILL_MIN_BYTES)
 }
 
+/// The exact SQL filter of the catch-up events query for ids strictly between `after` and
+/// `before`. The answering side compares requests against this same builder byte for byte.
+pub(crate) fn backfill_sql(after: i64, before: i64) -> String {
+    format!(
+        "id > {after} AND id < {before} AND instance NOT LIKE '%:%' AND instance != '_device' \
+         AND type NOT IN ('control', 'rpc_result') AND json_extract(data, '$._relay') IS NULL"
+    )
+}
+
 pub(crate) fn request_params(gap: &Gap) -> Value {
     let (last, max_bytes) = if gap.wide {
         (1, BACKFILL_WIDE_MAX_BYTES)
@@ -161,11 +170,7 @@ pub(crate) fn request_params(gap: &Gap) -> Value {
         (BACKFILL_BATCH, shrunk_budget(gap.shrink))
     };
     json!({
-        "sql": format!(
-            "id > {} AND id < {} AND instance NOT LIKE '%:%' AND instance != '_device' \
-             AND type NOT IN ('control', 'rpc_result') AND json_extract(data, '$._relay') IS NULL",
-            gap.after, gap.before
-        ),
+        "sql": backfill_sql(gap.after, gap.before),
         "last": last,
         "max_bytes": max_bytes,
     })
@@ -793,6 +798,66 @@ mod tests {
             load_gaps(&db, PEER).is_empty(),
             "abandoned after the attempt budget"
         );
+    }
+
+    #[test]
+    fn request_params_sql_bytes_are_pinned() {
+        let gap = Gap {
+            after: 10,
+            before: 20,
+            short_id: "ABCD".into(),
+            detected_at: 0.0,
+            request_id: None,
+            sent_at: 0.0,
+            attempts: 0,
+            recovered: 0,
+            wide: false,
+            shrink: 0,
+        };
+        assert_eq!(
+            request_params(&gap)["sql"].as_str().unwrap(),
+            "id > 10 AND id < 20 AND instance NOT LIKE '%:%' AND instance != '_device' AND type NOT IN ('control', 'rpc_result') AND json_extract(data, '$._relay') IS NULL"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_refused_answer_is_retried_then_abandoned_and_reported() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        synced_peer(&db, "ABCD", r#"["events"]"#);
+        record_gap(&db, PEER, "ABCD", 10, 20);
+
+        let mut sends = 0;
+        let mut abandoned = 0;
+        let mut pending: Option<String> = None;
+        let mut now = 1000.0;
+        for i in 0..(BACKFILL_MAX_ATTEMPTS + 2) {
+            if let Some(request_id) = pending.take() {
+                let refusal = json!({
+                    "request_id": request_id, "action": "events", "ok": false,
+                    "result": {"error": "remote control refused by this device (relay.accept_control=false)"},
+                    "_relay": {"device": PEER, "short": "ABCD", "id": 1000 + i as i64}
+                });
+                db.log_event("rpc_result", "_rpc", &refusal).unwrap();
+            }
+            let fresh = crate::shared::time::now_epoch_f64();
+            safe_kv_set(
+                &db,
+                &format!("relay_sync_time_{PEER}"),
+                Some(&fresh.to_string()),
+            );
+            let summary = tick(&db, "MINE", now, &mut |_, req, _| {
+                sends += 1;
+                pending = Some(req.to_string());
+                true
+            });
+            abandoned += summary.gaps_abandoned;
+            now += 1.0;
+        }
+        assert_eq!(sends, BACKFILL_MAX_ATTEMPTS as usize);
+        assert_eq!(abandoned, 1, "the refusal ends in a reported abandon");
+        assert!(load_gaps(&db, PEER).is_empty());
     }
 
     #[test]

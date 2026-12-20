@@ -672,6 +672,7 @@ const CONFIG_KEYS_NOT_IN_HELP: &[&str] = &[
     "relay_id",
     "relay_token",
     "relay_enabled",
+    "relay_accept_control",
     "timeout",
 ];
 
