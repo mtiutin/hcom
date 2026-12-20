@@ -942,8 +942,9 @@ fn handle_remote_config_set(
 }
 
 fn reject_remote_secret_field(field: &str) -> Result<(), String> {
-    let normalized = normalize_config_field(field);
+    let normalized = normalize_config_field(field).to_ascii_uppercase();
     let secret = match normalized.as_str() {
+        "HCOM_RELAY_ACCEPT_CONTROL" => "relay_accept_control",
         "HCOM_RELAY_PSK" => "relay_psk",
         "HCOM_RELAY_TOKEN" => "relay_token",
         "HCOM_RELAY_ID" => "relay_id",
@@ -1841,6 +1842,78 @@ mod tests {
         assert_eq!(result["disabled"], true);
         let updated = HcomConfig::load(None);
         assert!(!updated.relay_enabled);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_config_cannot_change_accept_control() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = test_db();
+        let config = HcomConfig::default();
+        let want = "relay_accept_control is not remotely queryable";
+        for name in [
+            "relay_accept_control",
+            "HCOM_RELAY_ACCEPT_CONTROL",
+            "HCOM_relay_accept_control",
+            "Relay_Accept_Control",
+        ] {
+            let attempts = [
+                (
+                    "set fields",
+                    handle_remote_config_set(
+                        &db,
+                        &json!({"field": name, "value": "true"}),
+                        "_:X",
+                        &config,
+                    ),
+                ),
+                (
+                    "set instance",
+                    handle_remote_config_set(
+                        &db,
+                        &json!({"instance": "nobody", "field": name, "value": "true"}),
+                        "_:X",
+                        &config,
+                    ),
+                ),
+                (
+                    "get fields",
+                    handle_remote_config_get(&db, &json!({"fields": [name]}), "_:X", &config),
+                ),
+                (
+                    "get instance",
+                    handle_remote_config_get(
+                        &db,
+                        &json!({"instance": "nobody", "field": name}),
+                        "_:X",
+                        &config,
+                    ),
+                ),
+            ];
+            for (leg, result) in attempts {
+                assert_eq!(result.unwrap_err(), want, "{leg} with {name}");
+            }
+        }
+        assert!(!HcomConfig::load(None).relay_accept_control);
+
+        // The dotted toml path is not a config key: set is unknown, get never reads the file.
+        let err = handle_remote_config_set(
+            &db,
+            &json!({"field": "relay.accept_control", "value": "true"}),
+            "_:X",
+            &config,
+        )
+        .unwrap_err();
+        assert!(err.contains("Unknown config key"), "{err}");
+        let got = handle_remote_config_get(
+            &db,
+            &json!({"fields": ["relay.accept_control"]}),
+            "_:X",
+            &config,
+        )
+        .unwrap();
+        assert_eq!(got["relay.accept_control"]["source"], "default", "{got}");
+        assert!(!HcomConfig::load(None).relay_accept_control);
     }
 
     #[test]
