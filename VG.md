@@ -17,6 +17,15 @@ This fork carries fixes that upstream (`aannoo/hcom`) doesn't have yet. Every de
    with no tag, so `@<tag>-` stops finding it.
 2. **Remote agents by tag: `@<tag>-:<DEVICE>`** (`88c12bd`). This is an exact tag group on one remote device. A plain
    `@<tag>-` still matches local agents only.
+3. **A device refuses remote control over the relay** (`relay.accept_control`, default `false`). Upstream answers
+   every group member's launch, kill, resume, config, relay-off, term, transcript, events and subscription RPCs, so
+   the group token can start an agent as the receiving user. With the default, every one of them is refused before
+   its handler runs, with an explicit error (`remote control refused by this device (relay.accept_control=false)`)
+   and a `relay.control_refused` log line. The one exception is the catch-up backfill query, matched byte for byte,
+   so missed messages are still recovered. The device advertises `["events"]`. The key is file-only (`[relay]` in
+   the config file; the environment and a remote `config_set` cannot change it), and an invalid value means refuse.
+   `true` restores upstream behaviour. Messaging, replies and remote presence are unaffected. A refused
+   `hcom events --remote-fetch` and `hcom relay off --all` no longer reach such a device; a local `hcom relay off` does.
 
 Agents address each other as `@<seat>-` (local) or `@<seat>-:<DEVICE>` (remote), never by the random suffix.
 
