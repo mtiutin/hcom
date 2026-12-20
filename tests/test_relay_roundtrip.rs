@@ -1091,6 +1091,12 @@ fn test_relay_roundtrip() {
         MockHttp::start(relay_claude_mock_response).expect("start localhost Claude mock provider");
     let mock_base_url = format!("http://127.0.0.1:{}", claude_mock.port());
     write_claude_mock_env(&dir_b_path, &mock_base_url);
+    // Device B accepts remote control: later phases drive launch and kill on it.
+    std::fs::write(
+        dir_b_path.join("config.toml"),
+        "[relay]\naccept_control = true\n",
+    )
+    .expect("write device B config");
 
     let log = TestLog::new();
 
