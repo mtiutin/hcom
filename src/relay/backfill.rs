@@ -822,6 +822,46 @@ mod tests {
 
     #[test]
     #[serial]
+    fn a_refused_answer_is_retried_then_abandoned_and_reported() {
+        let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
+        let db = HcomDb::open().unwrap();
+        synced_peer(&db, "ABCD", r#"["events"]"#);
+        record_gap(&db, PEER, "ABCD", 10, 20);
+
+        let mut sends = 0;
+        let mut abandoned = 0;
+        let mut pending: Option<String> = None;
+        let mut now = 1000.0;
+        for i in 0..(BACKFILL_MAX_ATTEMPTS + 2) {
+            if let Some(request_id) = pending.take() {
+                let refusal = json!({
+                    "request_id": request_id, "action": "events", "ok": false,
+                    "result": {"error": "remote control refused by this device (relay.accept_control=false)"},
+                    "_relay": {"device": PEER, "short": "ABCD", "id": 1000 + i as i64}
+                });
+                db.log_event("rpc_result", "_rpc", &refusal).unwrap();
+            }
+            let fresh = crate::shared::time::now_epoch_f64();
+            safe_kv_set(
+                &db,
+                &format!("relay_sync_time_{PEER}"),
+                Some(&fresh.to_string()),
+            );
+            let summary = tick(&db, "MINE", now, &mut |_, req, _| {
+                sends += 1;
+                pending = Some(req.to_string());
+                true
+            });
+            abandoned += summary.gaps_abandoned;
+            now += 1.0;
+        }
+        assert_eq!(sends, BACKFILL_MAX_ATTEMPTS as usize);
+        assert_eq!(abandoned, 1, "the refusal ends in a reported abandon");
+        assert!(load_gaps(&db, PEER).is_empty());
+    }
+
+    #[test]
+    #[serial]
     fn an_offline_peer_keeps_its_gap_without_spending_attempts() {
         let (_dir, _hcom_dir, _home, _guard) = isolated_test_env();
         let db = HcomDb::open().unwrap();
